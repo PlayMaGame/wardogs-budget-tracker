@@ -51,6 +51,7 @@ from gold_price import GoldPriceService
 from breadcrumbs import BreadcrumbReader
 from dashboard import DashboardData, DashboardServer
 from history_store import HistoryStore, parse_iso
+from match_admin import delete_match as delete_match_files
 from names import display_faction, display_map_name
 from overlay import Overlay, enable_dpi_awareness
 from role_xp import read_role_xp
@@ -60,6 +61,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 EVENTS_CSV = os.path.join(DATA_DIR, "cash_events.csv")
 HISTORY_JSON = os.path.join(DATA_DIR, "history.json")
+BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 
 APP_ID = 1867240
 GAME_PROCESS = "WardogsClient-Win64-Shipping.exe"
@@ -753,6 +755,14 @@ class _SeasonRequest:
         self.error = None
 
 
+class _DeleteRequest:
+    def __init__(self, uid):
+        self.uid = uid
+        self.event = threading.Event()
+        self.result = None
+        self.error = None
+
+
 class Tracker:
     def __init__(
         self,
@@ -783,6 +793,8 @@ class Tracker:
         self.gold = gold if gold is not None else GoldPriceService()
         self._season_requests = []
         self._season_lock = threading.Lock()
+        self._delete_requests = []
+        self._delete_lock = threading.Lock()
         self.fps = None
         self.game_pid = None
         self.game_elevated = None
@@ -1150,6 +1162,67 @@ class Tracker:
                 request.error = exc
             finally:
                 request.event.set()
+
+    def request_delete_match(self, uid, timeout=10.0):
+        """Queue a completed-match delete for the tracker loop."""
+        if self.history is None:
+            raise RuntimeError("history is not available")
+        active = self.history.active_match
+        if active is not None and active.get("id") == uid:
+            raise ValueError("The match that is still running cannot be deleted.")
+        request = _DeleteRequest(uid)
+        with self._delete_lock:
+            self._delete_requests.append(request)
+        if not request.event.wait(timeout):
+            with self._delete_lock:
+                try:
+                    self._delete_requests.remove(request)
+                except ValueError:
+                    pass
+            raise TimeoutError("the tracker did not respond in time")
+        if request.error is not None:
+            raise request.error
+        return request.result
+
+    def process_delete_match_requests(self):
+        while True:
+            with self._delete_lock:
+                if not self._delete_requests:
+                    return
+                request = self._delete_requests.pop(0)
+            try:
+                request.result = self.delete_match(request.uid)
+            except Exception as exc:
+                request.error = exc
+            finally:
+                request.event.set()
+
+    def delete_match(self, uid):
+        if self.history is None:
+            raise RuntimeError("history is not available")
+        result = delete_match_files(
+            self.history.path,
+            EVENTS_CSV,
+            uid,
+            backup_root=BACKUP_DIR,
+        )
+        deleted = result.get("deleted") or {}
+        active_session = self.history.active_session or {}
+        if deleted.get("session_id") == active_session.get("id"):
+            self.session_spent = max(
+                0, self.session_spent - _int(deleted.get("spent"))
+            )
+            self.session_gained = max(
+                0, self.session_gained - _int(deleted.get("gained"))
+            )
+            self.session_balance -= _int(deleted.get("net"))
+        self.history.load()
+        self.last_match = self.history.last_match
+        self.last_match_chart = None
+        if self.overlay is not None:
+            self.update_overlay()
+        self.update_header()
+        return result
 
     def save_history(self):
         if self.history is None:
@@ -1919,6 +1992,7 @@ class Tracker:
         tick = 0
         while True:
             self.process_new_season_requests()
+            self.process_delete_match_requests()
             self.poll_breadcrumbs()
             self.handle(self.presence.read())
             self.update_header()
@@ -2254,6 +2328,7 @@ def main():
                 data=DashboardData(HISTORY_JSON, EVENTS_CSV),
                 season_store=tracker.seasons,
                 on_new_season=tracker.request_new_season,
+                on_delete_match=tracker.request_delete_match,
                 auto_open=args.dashboard_open,
                 gold=tracker.gold,
             )

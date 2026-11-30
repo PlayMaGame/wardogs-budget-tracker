@@ -4,9 +4,11 @@ Run it with ``python dashboard.py`` and open http://127.0.0.1:8765/.  It reads
 the same ``data/history.json`` and ``data/cash_events.csv`` the tracker writes;
 it never touches the game, Steam, or the input files.
 
-The dashboard is read-only except for the explicit New Season action.  That
-action asks for a name, archives the current files under ``data/seasons/`` and
-starts a fresh current season.  It is accepted only from this computer.
+The dashboard is read-only except for two explicit actions: starting a new
+season, and deleting a completed match.  New Season asks for a name, archives
+the current files under ``data/seasons/`` and starts a fresh current season.
+Deleting a match removes the match and its cash events after making a backup.
+Both actions are accepted only from this computer.
 
 The tracker starts this server automatically.  Use ``--host 0.0.0.0`` to make it
 reachable from another PC on the same network.
@@ -30,6 +32,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from history_store import empty_state, parse_iso
 from gold_price import GoldPriceService
+from match_admin import delete_match as delete_match_files
 from names import display_faction, display_map_name
 from seasons import (
     InvalidSeasonName,
@@ -41,6 +44,7 @@ from seasons import (
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
+BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 HISTORY_JSON = os.path.join(DATA_DIR, "history.json")
 EVENTS_CSV = os.path.join(DATA_DIR, "cash_events.csv")
 INDEX_HTML = os.path.join(BASE_DIR, "dashboard", "index.html")
@@ -439,6 +443,25 @@ class DashboardData:
         detail["role_xp"] = detail.get("role_xp") or {}
         return detail
 
+    def delete_match(self, uid):
+        history_dir = os.path.dirname(os.path.abspath(self.history_path))
+        try:
+            inside_data = (
+                os.path.commonpath([history_dir, os.path.abspath(DATA_DIR)])
+                == os.path.abspath(DATA_DIR)
+            )
+        except ValueError:
+            inside_data = False
+        backup_root = (
+            BACKUP_DIR if inside_data else os.path.join(history_dir, "backups")
+        )
+        return delete_match_files(
+            self.history_path,
+            self.events_path,
+            uid,
+            backup_root=backup_root,
+        )
+
     def insights(self):
         history = self._history()
         all_matches = self._all_matches()
@@ -630,6 +653,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     seasons = None
     gold = None
     on_new_season = None
+    on_delete_match = None
     index_path = INDEX_HTML
 
     def log_message(self, format, *args):
@@ -772,32 +796,47 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self._send(404, "not found", "text/plain; charset=utf-8")
 
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        payload = json.loads(raw.decode("utf-8") or "{}")
+        if not isinstance(payload, dict):
+            raise ValueError("body must be a JSON object")
+        return payload
+
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path != "/api/new-season":
+        if parsed.path not in ("/api/new-season", "/api/match/delete"):
             self._send(404, "not found", "text/plain; charset=utf-8")
             return
         if not is_loopback_address(self.client_address[0]):
             self._json(
-                {"error": "New Season can only be started from this computer."},
+                {"error": "Changes can only be made from this computer."},
                 status=403,
             )
             return
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b"{}"
-            payload = json.loads(raw.decode("utf-8") or "{}")
-            if not isinstance(payload, dict):
-                raise ValueError("body must be a JSON object")
-            name = sanitize_name(payload.get("name"))
-            if self.on_new_season is not None:
-                result = self.on_new_season(name)
+            payload = self._read_json()
+            if parsed.path == "/api/new-season":
+                name = sanitize_name(payload.get("name"))
+                if self.on_new_season is not None:
+                    result = self.on_new_season(name)
+                else:
+                    if self.seasons is None:
+                        raise RuntimeError("season archives are not available")
+                    descriptor = self.seasons.archive(name)
+                    self.seasons.reset_current()
+                    result = {"ok": True, "season": descriptor}
             else:
-                if self.seasons is None:
-                    raise RuntimeError("season archives are not available")
-                descriptor = self.seasons.archive(name)
-                self.seasons.reset_current()
-                result = {"ok": True, "season": descriptor}
+                uid = str(payload.get("id") or "").strip()
+                if not uid:
+                    raise ValueError("match id is required")
+                season = payload.get("season")
+                current = not season or str(season).strip().lower() == "current"
+                if current and self.on_delete_match is not None:
+                    result = self.on_delete_match(uid)
+                else:
+                    result = self._season_data(season).delete_match(uid)
             self._json(result)
         except InvalidSeasonName as exc:
             self._json({"error": str(exc)}, status=400)
@@ -805,12 +844,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._json({"error": str(exc)}, status=409)
         except SeasonNotFound as exc:
             self._json({"error": str(exc)}, status=404)
+        except LookupError as exc:
+            self._json({"error": str(exc)}, status=404)
         except TimeoutError as exc:
             self._json({"error": str(exc)}, status=504)
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             self._json({"error": str(exc)}, status=400)
         except Exception as exc:
-            self._json({"error": f"could not start a new season: {exc}"}, status=500)
+            self._json({"error": f"could not complete the request: {exc}"}, status=500)
 
 
 class DashboardServer:
@@ -825,6 +866,7 @@ class DashboardServer:
         auto_open=False,
         season_store=None,
         on_new_season=None,
+        on_delete_match=None,
         gold=None,
     ):
         self.host = host
@@ -833,6 +875,7 @@ class DashboardServer:
         self.index_path = index_path
         self.auto_open = auto_open
         self.on_new_season = on_new_season
+        self.on_delete_match = on_delete_match
         self.gold = gold if gold is not None else GoldPriceService()
         self.season_store = season_store
         if self.season_store is None:
@@ -865,6 +908,11 @@ class DashboardServer:
                 "seasons": self.season_store,
                 "gold": self.gold,
                 "on_new_season": self.on_new_season,
+                "on_delete_match": (
+                    staticmethod(self.on_delete_match)
+                    if self.on_delete_match is not None
+                    else None
+                ),
                 "index_path": self.index_path,
             },
         )

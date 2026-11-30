@@ -62,6 +62,11 @@
   }
   button.danger:hover:not(:disabled) { background: #4a1919; border-color: #8a3535; }
   button.danger:disabled { opacity: .45; cursor: not-allowed; }
+  button.delete-match {
+    background: #2a1111; color: #ff9d9d; border: 1px solid #5a2222; border-radius: 6px;
+    padding: 3px 8px; font: inherit; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  button.delete-match:hover { background: #3a1414; border-color: #8a3535; }
 
   .season-bar {
     display: flex; align-items: center; gap: 10px; margin-top: 18px; padding: 9px 12px;
@@ -509,6 +514,17 @@ function showError(err) {
   node.textContent = err ? String(err.message || err) : "";
   node.hidden = !err;
 }
+async function postJson(path, payload) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `request failed (${response.status})`);
+  return data;
+}
+
 async function api(path) {
   const response = await fetch(withSeason(path), { cache: "no-store" });
   if (!response.ok) throw new Error(`${path} → HTTP ${response.status}`);
@@ -970,7 +986,7 @@ function renderOverview(state) {
 function matchesTable(matches, clickable = true) {
   if (!matches.length) return '<div class="empty">No matches match these filters.</div>';
   return `<table><thead><tr>
-    <th>When</th><th>Faction</th><th>Map</th><th class="num">Net</th><th class="num">Spent</th><th class="num">Gained</th><th class="num">Duration</th><th class="num">Cash/h</th><th class="num">Lives</th><th>Flags</th>
+    <th>When</th><th>Faction</th><th>Map</th><th class="num">Net</th><th class="num">Spent</th><th class="num">Gained</th><th class="num">Duration</th><th class="num">Cash/h</th><th class="num">Lives</th><th>Flags</th>${clickable ? "<th></th>" : ""}
   </tr></thead><tbody>${matches.map((m) => `<tr ${clickable ? `class="clickable" data-uid="${esc(m.id)}"` : ""}>
     <td>${when(m.started_at)}</td>
     <td>${esc(m.faction || "?")}</td>
@@ -982,12 +998,34 @@ function matchesTable(matches, clickable = true) {
     <td class="num">${m.cash_per_hour == null ? "--" : money(m.cash_per_hour)}</td>
     <td class="num">${m.lives == null ? "--" : m.lives}</td>
     <td>${flags(m)}</td>
+    ${clickable ? `<td>${m.active ? "" : `<button class="delete-match" type="button" data-delete-uid="${esc(m.id)}">delete</button>`}</td>` : ""}
   </tr>`).join("")}</tbody></table>`;
 }
 function bindMatchRows() {
   document.querySelectorAll("tr[data-uid]").forEach((row) => {
     row.addEventListener("click", () => loadMatch(row.dataset.uid).catch(showError));
   });
+  document.querySelectorAll("[data-delete-uid]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteMatch(button.dataset.deleteUid).catch(showError);
+    });
+  });
+}
+async function deleteMatch(uid) {
+  const match = (app.matches || []).find((item) => item.id === uid) || {};
+  const label = `${when(match.started_at)} · ${match.map || "Unknown"} · ${money(match.net)}`;
+  if (!window.confirm(`Delete this match?\n\n${label}\n\nThis removes the match and its cash events. A backup is made first.`)) return;
+  const result = await postJson("/api/match/delete", { id: uid, season: app.season || null });
+  showToast(`Deleted match. Backup: ${result.backup || "backups"}`);
+  if (app.selected && app.selected.id === uid) {
+    app.selected = null;
+    $("#match-detail").innerHTML = "";
+  }
+  await loadMatches();
+  await loadState();
+  await loadInsights();
+  await loadSeasons();
 }
 async function loadMatches() {
   const season = app.season;
