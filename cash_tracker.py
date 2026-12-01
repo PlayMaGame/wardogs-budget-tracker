@@ -51,7 +51,10 @@ from gold_price import GoldPriceService
 from breadcrumbs import BreadcrumbReader
 from dashboard import DashboardData, DashboardServer
 from history_store import HistoryStore, parse_iso
-from match_admin import delete_match as delete_match_files
+from match_admin import (
+    delete_match as delete_match_files,
+    repair_duplicate_match_ids,
+)
 from names import display_faction, display_map_name
 from overlay import Overlay, enable_dpi_awareness
 from role_xp import read_role_xp
@@ -71,6 +74,16 @@ MISS_THRESHOLD = 5
 PROCESS_CHECK_EVERY = 5
 AUTO_STOP_GRACE = 3.0
 CREATE_NO_WINDOW = 0x08000000
+
+
+def _hidden_startupinfo():
+    """Hide console windows even when a child process creates its own."""
+    if os.name != "nt":
+        return None
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return info
 
 EVENTS_HEADER = [
     "time_utc",
@@ -319,6 +332,7 @@ def game_pid():
             text=True,
             timeout=10,
             creationflags=CREATE_NO_WINDOW,
+            startupinfo=_hidden_startupinfo(),
         )
         for row in csv.reader(result.stdout.splitlines()):
             if len(row) >= 2 and row[0].strip().lower() == GAME_PROCESS.lower():
@@ -1242,6 +1256,32 @@ class Tracker:
             )
         self.history.save()
 
+    def _next_match_number(self):
+        """Highest match number already used in this session, or 0."""
+        if self.history is None:
+            return max(0, int(self.match_id or 0))
+        session_id = self.current_session_id
+        highest = 0
+        candidates = list(self.history.data.get("matches") or [])
+        active = self.history.active_match
+        if active:
+            candidates.append(active)
+        last = self.history.last_match
+        if last and all(item is not last for item in candidates):
+            candidates.append(last)
+        for match in candidates:
+            if not isinstance(match, dict):
+                continue
+            if session_id and match.get("session_id") != session_id:
+                continue
+            uid = str(match.get("id") or "")
+            if "-m" not in uid:
+                continue
+            suffix = uid.rsplit("-m", 1)[-1]
+            if suffix.isdigit():
+                highest = max(highest, int(suffix))
+        return highest
+
     # -------------------------------------------------------------- session
     def start_session(self, resume=False, pid=None):
         if self.match_active:
@@ -1256,7 +1296,7 @@ class Tracker:
             self.session_spent = int(session.get("spent") or 0)
             self.session_gained = int(session.get("gained") or 0)
             self.session_balance = int(session.get("balance") or 0)
-            self.match_id = int(session.get("matches") or 0)
+            self.match_id = self._next_match_number()
             self.last_match = self.history.last_match
             self.saw_menu = self.history.active_match is None
             self.playing_reads = 0
@@ -1287,6 +1327,7 @@ class Tracker:
         if self.history is not None:
             self.history.start_session(pid)
             self.current_session_id = (self.history.active_session or {}).get("id")
+            self.match_id = 0
             self.last_match = self.history.last_match
         else:
             self.last_match = None
@@ -1358,8 +1399,7 @@ class Tracker:
         self.match_curve = match_curve_from_events(
             self.current_match_uid, self.match_started_utc
         ) or [(0.0, self.match_balance)]
-        session = self.history.active_session or {}
-        self.match_id = int(session.get("matches") or 0)
+        self.match_id = self._next_match_number()
         self.playing_reads = 0
         self.miss_reads = 0
         gap = self.history.match_gap_seconds()
@@ -1380,7 +1420,7 @@ class Tracker:
     # ---------------------------------------------------------------- match
     def start_match(self, faction, profit):
         self.match_active = True
-        self.match_id += 1
+        self.match_id = max(self.match_id, self._next_match_number()) + 1
         self.match_started = datetime.now()
         self.match_partial = not self.saw_menu
         self.partial_baseline_pending = False
@@ -1417,6 +1457,10 @@ class Tracker:
         if self.history is not None:
             self.history.start_match(self.match_faction, partial=self.match_partial)
             self.current_match_uid = (self.history.active_match or {}).get("id")
+            if self.current_match_uid:
+                suffix = str(self.current_match_uid).rsplit("-m", 1)[-1]
+                if suffix.isdigit():
+                    self.match_id = int(suffix)
             self.history.update_match_meta(
                 map=self.match_map,
                 map_raw=self.match_map_raw,
@@ -2248,6 +2292,20 @@ def main():
     history = HistoryStore(HISTORY_JSON)
     if not os.path.exists(HISTORY_JSON):
         history.migrate_csv(EVENTS_CSV)
+    try:
+        repaired = repair_duplicate_match_ids(
+            HISTORY_JSON, EVENTS_CSV, BACKUP_DIR
+        )
+        if repaired:
+            history.load()
+            names = ", ".join(
+                f"{item['old']} -> {item['new']}"
+                for item in repaired.get("renamed") or []
+            )
+            print(f"Repaired duplicate match IDs: {names}")
+            print(f"Backup: {repaired.get('backup')}")
+    except Exception as exc:
+        print(f"Could not repair duplicate match IDs: {exc}")
 
     if args.history:
         print(history.render_history(args.history_limit))

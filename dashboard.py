@@ -260,38 +260,44 @@ class DashboardData:
         return result
 
     def _session_curve(self, session, matches):
+        """Session net over time from the recorded session balances.
+
+        The old version rebuilt the curve by walking matches and looking up
+        events by ``match_uid``.  Duplicate match IDs made one match consume
+        another match's events, which produced impossible spikes.  The event
+        log already stores the running session balance, so use that directly.
+        """
         started = session.get("started_at")
-        curve = [{"time": started, "balance": 0}] if started else []
-        offset = 0
-        for match in reversed(matches):
-            match_start = match.get("started_at")
-            if match_start and (not curve or curve[-1]["time"] != match_start):
-                curve.append({"time": match_start, "balance": offset})
-            running = 0
-            for event in self._match_events(match):
-                if event.get("event") not in ("spent", "gained"):
-                    continue
-                event_time = event.get("time_utc")
-                if not event_time:
-                    continue
-                amount = event.get("amount")
-                if amount in (None, ""):
-                    running = _int(event.get("match_balance"))
-                else:
-                    running += _int(amount)
-                curve.append({"time": event_time, "balance": offset + running})
-            offset += _int(match.get("net"))
-            ended = match.get("ended_at")
-            if ended and (not curve or curve[-1]["time"] != ended):
-                curve.append({"time": ended, "balance": offset})
-            elif match.get("active") and not ended:
-                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                last = parse_iso(curve[-1]["time"]) if curve else None
-                if last is None or last < parse_iso(now):
-                    curve.append({"time": now, "balance": offset})
+        if not started:
+            return []
+        curve = [{"time": started, "balance": 0}]
+        session_id = session.get("id")
+        events = [
+            event
+            for event in self._events()
+            if event.get("session_id") == session_id
+            and event.get("event") in ("spent", "gained")
+            and event.get("time_utc")
+        ]
+        events.sort(
+            key=lambda event: parse_iso(event.get("time_utc"))
+            or datetime.min.replace(tzinfo=timezone.utc)
+        )
+        for event in events:
+            when = event["time_utc"]
+            balance = _int(event.get("session_balance"))
+            if curve and curve[-1]["time"] == when:
+                curve[-1]["balance"] = balance
+            else:
+                curve.append({"time": when, "balance": balance})
         ended = session.get("ended_at")
-        if ended and (not curve or curve[-1]["time"] != ended):
-            curve.append({"time": ended, "balance": offset})
+        if ended and curve[-1]["time"] != ended:
+            curve.append({"time": ended, "balance": curve[-1]["balance"]})
+        elif not ended and session.get("active") and len(curve) > 1:
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            last = parse_iso(curve[-1]["time"])
+            if last is None or last < parse_iso(now):
+                curve.append({"time": now, "balance": curve[-1]["balance"]})
         return curve
 
     # -------------------------------------------------------------- public

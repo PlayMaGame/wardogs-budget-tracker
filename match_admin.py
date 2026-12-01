@@ -12,7 +12,7 @@ import csv
 import json
 import os
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 
 from history_store import HistoryStore, iso, parse_iso
 
@@ -41,9 +41,9 @@ def _copy_if_exists(source, target_dir):
         shutil.copy2(source, os.path.join(target_dir, os.path.basename(source)))
 
 
-def _backup_dir(backup_root, stamp):
+def _backup_dir(backup_root, stamp, label="pre-delete-match"):
     os.makedirs(backup_root, exist_ok=True)
-    base = os.path.join(backup_root, f"{stamp}-pre-delete-match")
+    base = os.path.join(backup_root, f"{stamp}-{label}")
     candidate = base
     index = 2
     while os.path.exists(candidate):
@@ -51,6 +51,207 @@ def _backup_dir(backup_root, stamp):
         index += 1
     os.makedirs(candidate)
     return candidate
+
+
+def _match_suffix(match):
+    uid = str((match or {}).get("id") or "")
+    if "-m" not in uid:
+        return None
+    suffix = uid.rsplit("-m", 1)[-1]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def _max_match_suffix(matches, active, last, session_id):
+    highest = 0
+    for match in list(matches) + [active, last]:
+        if not isinstance(match, dict):
+            continue
+        if session_id and match.get("session_id") != session_id:
+            continue
+        suffix = _match_suffix(match)
+        if suffix is not None:
+            highest = max(highest, suffix)
+    return highest
+
+
+def _in_window(when, started, ended):
+    if when is None:
+        return False
+    if started and when < started:
+        return False
+    if ended and when > ended:
+        return False
+    return True
+
+
+def _write_event_rows(events_path, rows, fieldnames):
+    tmp = events_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=fieldnames, extrasaction="ignore"
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(tmp, events_path)
+
+
+def repair_duplicate_match_ids(history_path, events_path, backup_root=None):
+    """Give duplicate completed match IDs a unique ``-mN`` suffix.
+
+    A deleted match can lower the session match count, causing the tracker to
+    reuse an existing suffix.  The Live curve no longer depends on match IDs,
+    but duplicate IDs still break match details and event lookup, so repair
+    them once at startup after making a backup.
+    """
+    if not os.path.exists(history_path):
+        return None
+    store = HistoryStore(history_path)
+    data = store.data
+    matches = [item for item in (data.get("matches") or []) if isinstance(item, dict)]
+    groups = {}
+    for match in matches:
+        uid = str(match.get("id") or "").strip()
+        if uid:
+            groups.setdefault(uid, []).append(match)
+    duplicates = {uid: group for uid, group in groups.items() if len(group) > 1}
+    if not duplicates:
+        return None
+
+    active = data.get("active_match")
+    last = data.get("last_match")
+    backup_root = backup_root or os.path.join(
+        os.path.dirname(os.path.abspath(history_path)), "..", "backups"
+    )
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = _backup_dir(
+        os.path.abspath(backup_root), stamp, "pre-match-id-repair"
+    )
+    _copy_if_exists(history_path, backup_dir)
+    _copy_if_exists(history_path + ".bak", backup_dir)
+    _copy_if_exists(events_path, backup_dir)
+    _copy_if_exists(events_path + ".bak", backup_dir)
+
+    renamed = []
+    known_ids = {str(item.get("id") or "") for item in matches}
+    if isinstance(active, dict):
+        known_ids.add(str(active.get("id") or ""))
+    if isinstance(last, dict):
+        known_ids.add(str(last.get("id") or ""))
+
+    for old_id, group in duplicates.items():
+        group.sort(
+            key=lambda item: parse_iso(item.get("started_at"))
+            or datetime.min.replace(tzinfo=timezone.utc)
+        )
+        keep = group[0]
+        if isinstance(active, dict) and active.get("started_at") in {
+            item.get("started_at") for item in group
+        }:
+            keep = next(
+                item
+                for item in group
+                if item.get("started_at") == active.get("started_at")
+            )
+        session_id = keep.get("session_id") or group[0].get("session_id") or ""
+        next_suffix = _max_match_suffix(matches, active, last, session_id) + 1
+        for match in group:
+            if match is keep:
+                continue
+            while True:
+                new_id = (
+                    f"{session_id}-m{next_suffix}"
+                    if session_id
+                    else f"{old_id}-r{next_suffix}"
+                )
+                if new_id not in known_ids:
+                    break
+                next_suffix += 1
+            known_ids.add(new_id)
+            started = parse_iso(match.get("started_at"))
+            ended = parse_iso(match.get("ended_at"))
+            match["id"] = new_id
+            renamed.append(
+                {
+                    "old": old_id,
+                    "new": new_id,
+                    "suffix": next_suffix,
+                    "started_at": match.get("started_at"),
+                    "ended_at": match.get("ended_at"),
+                    "_started": started,
+                    "_ended": ended,
+                }
+            )
+            if (
+                isinstance(last, dict)
+                and last.get("id") == old_id
+                and last.get("started_at") == match.get("started_at")
+            ):
+                last["id"] = new_id
+            next_suffix += 1
+
+    if not renamed:
+        return None
+
+    with open(
+        os.path.join(backup_dir, "repaired-match-ids.json"), "w", encoding="utf-8"
+    ) as handle:
+        json.dump(
+            {
+                "repaired_at": iso(),
+                "renamed": [
+                    {key: value for key, value in item.items() if not key.startswith("_")}
+                    for item in renamed
+                ],
+                "history": os.path.abspath(history_path),
+                "events": os.path.abspath(events_path),
+            },
+            handle,
+            indent=2,
+        )
+
+    removed = 0
+    try:
+        store.data = data
+        if not store.save():
+            raise OSError("could not save history")
+        if os.path.exists(events_path):
+            with open(events_path, "r", encoding="utf-8", newline="") as handle:
+                reader = csv.DictReader(handle)
+                rows = list(reader)
+                fieldnames = reader.fieldnames or EVENT_FIELDS
+            for row in rows:
+                row_uid = (row.get("match_uid") or "").strip()
+                if not row_uid:
+                    continue
+                when = parse_iso(row.get("time_utc"))
+                for item in renamed:
+                    if item["old"] != row_uid:
+                        continue
+                    if _in_window(when, item["_started"], item["_ended"]):
+                        row["match_uid"] = item["new"]
+                        row["match_id"] = str(item["suffix"])
+                        removed += 1
+                        break
+            _write_event_rows(events_path, rows, fieldnames)
+    except Exception:
+        _restore(backup_dir, history_path, events_path)
+        raise
+
+    try:
+        backup_label = os.path.relpath(
+            backup_dir, os.path.dirname(os.path.abspath(backup_root))
+        )
+    except ValueError:
+        backup_label = backup_dir
+    return {
+        "ok": True,
+        "renamed": [
+            {key: value for key, value in item.items() if not key.startswith("_")}
+            for item in renamed
+        ],
+        "updated_events": removed,
+        "backup": backup_label.replace(os.sep, "/"),
+    }
 
 
 def _belongs_to_match(row, match):

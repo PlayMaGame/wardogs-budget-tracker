@@ -19,6 +19,16 @@ from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+
+def _hidden_startupinfo():
+    """Hide console windows even when a child process creates its own."""
+    if os.name != "nt":
+        return None
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return info
 THREAD_PRIORITY_BELOW_NORMAL = -1
 
 SYSTEM_ROOT = os.environ.get("SystemRoot", r"C:\Windows")
@@ -39,6 +49,7 @@ def _run(command: list[str], timeout: float = 20.0) -> subprocess.CompletedProce
         errors="replace",
         timeout=timeout,
         creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+        startupinfo=_hidden_startupinfo(),
     )
 
 

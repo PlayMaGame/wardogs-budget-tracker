@@ -48,6 +48,30 @@ def _int(value):
         return 0
 
 
+def _match_suffix(match):
+    uid = str((match or {}).get("id") or "")
+    if "-m" not in uid:
+        return None
+    suffix = uid.rsplit("-m", 1)[-1]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def _next_match_number(state, session_id):
+    highest = 0
+    for match in list(state.get("matches") or []) + [
+        state.get("active_match"),
+        state.get("last_match"),
+    ]:
+        if not isinstance(match, dict):
+            continue
+        if match.get("session_id") != session_id:
+            continue
+        suffix = _match_suffix(match)
+        if suffix is not None:
+            highest = max(highest, suffix)
+    return highest + 1
+
+
 def _empty_lifetime():
     return {"sessions": 0, "matches": 0, "balance": 0, "spent": 0, "gained": 0}
 
@@ -283,9 +307,10 @@ class HistoryStore:
             self.start_session()
         session = self.active_session
         session["matches"] = _int(session.get("matches")) + 1
+        number = _next_match_number(self.data, session["id"])
         now = utcnow()
         match = {
-            "id": f"{session['id']}-m{session['matches']}",
+            "id": f"{session['id']}-m{number}",
             "session_id": session["id"],
             "started_at": iso(now),
             "ended_at": None,
