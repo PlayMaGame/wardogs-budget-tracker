@@ -307,15 +307,9 @@
         <div id="live-graph-meta" class="muted small"></div>
         <div id="live-graph-chart" style="margin-top:10px"></div>
       </div>
-      <div class="row" style="margin-top:14px">
-        <div class="panel">
-          <h2>Recent cash events <span class="muted" id="events-note"></span></h2>
-          <div id="recent-events" class="events"></div>
-        </div>
-        <div class="panel">
-          <h2>Session at a glance</h2>
-          <div id="live-session" class="grid"></div>
-        </div>
+      <div class="panel" style="margin-top:14px">
+        <h2>Recent cash events <span class="muted" id="events-note"></span></h2>
+        <div id="recent-events" class="events"></div>
       </div>
     </section>
 
@@ -355,6 +349,13 @@
     </section>
 
     <section id="tab-matches" hidden>
+      <div id="current-match-panel" class="panel" hidden>
+        <div class="detail-head">
+          <h2>Current match <span class="badge active">LIVE</span></h2>
+          <span id="current-match-meta" class="muted small"></span>
+        </div>
+        <div id="current-match-cards" class="grid"></div>
+      </div>
       <div class="panel">
         <div class="filters">
           <input id="filter-q" type="search" placeholder="Search id, faction, map…">
@@ -447,6 +448,7 @@
 <div id="gold-pop" class="gold-pop" hidden></div>
 
 <script>
+const TAB_NAMES = ["live", "overview", "graph", "matches", "insights"];
 const app = {
   state: null,
   insights: null,
@@ -612,9 +614,22 @@ async function selectSeason(id) {
 }
 
 // ------------------------------------------------------------------ tabs
+function tabFromHash() {
+  const raw = (window.location.hash || "").replace(/^#/, "").split("?")[0].toLowerCase();
+  return TAB_NAMES.includes(raw) ? raw : "live";
+}
+function setTabHash(name, options = {}) {
+  const url = new URL(window.location.href);
+  if (url.hash === `#${name}`) return;
+  url.hash = name;
+  if (options.push) window.history.pushState(null, "", url);
+  else window.history.replaceState(null, "", url);
+}
 function showTab(name, options = {}) {
   if (name === "live" && app.season) name = "overview";
+  if (!TAB_NAMES.includes(name)) name = "live";
   app.activeTab = name;
+  if (options.updateHash !== false) setTabHash(name, options);
   document.querySelectorAll("nav.tabs button").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === name);
   });
@@ -634,14 +649,16 @@ function showTab(name, options = {}) {
   if (name === "insights") loadInsights().catch(showError);
 }
 document.querySelectorAll("nav.tabs button").forEach((btn) => {
-  btn.addEventListener("click", () => showTab(btn.dataset.tab));
+  btn.addEventListener("click", () => showTab(btn.dataset.tab, { push: true }));
+});
+window.addEventListener("hashchange", () => {
+  showTab(tabFromHash(), { updateHash: false });
 });
 
 // ---------------------------------------------------------------- live
 function renderLive(state) {
   app.state = state;
   const session = state.active_session || state.last_session || {};
-  const match = state.active_match || state.last_match || null;
   const live = Boolean(state.active_match);
   const pill = $("#live-pill");
   if (app.season) {
@@ -654,28 +671,20 @@ function renderLive(state) {
   $("#updated").textContent = state.updated_at ? `updated ${clock(state.updated_at)}` : "waiting for data";
 
   const seasonNet = Number(session.balance) || 0;
-  const matchNet = match ? Number(match.balance) || 0 : 0;
-  const matchRate = match ? match.cash_per_hour : null;
+  const matches = Number(session.matches) || 0;
+  const seasonSeconds = Number(session.duration_s) || 0;
+  const seasonRate = seasonSeconds > 0 ? (seasonNet / seasonSeconds) * 3600 : null;
   const liveCards = [
-    card("Season net", money(seasonNet), `${Number(session.matches) || 0} matches`, clsFor(seasonNet)),
-    card("Match net", match ? money(matchNet) : "--", live ? "in progress" : match ? "last match" : "waiting for a match", clsFor(matchNet)),
-    card("Spent", money(match ? match.spent : session.spent, false), match ? "this match" : "this season", ""),
-    card("Gained", money(match ? match.gained : session.gained, false), match ? "this match" : "this season", ""),
-    card("Cash / hour", matchRate == null ? "--" : money(matchRate), match ? "match pace" : "no sample", clsFor(matchRate)),
-    card("Map", match && match.map ? esc(match.map) : "--", match ? `${match.lives == null ? "--" : match.lives} lives` : "not available", ""),
+    card("Season net", money(seasonNet), `${matches} matches`, clsFor(seasonNet)),
+    card("Season spent", money(session.spent, false), "this season", ""),
+    card("Season gained", money(session.gained, false), "this season", ""),
+    card("Season cash / hour", seasonRate == null ? "--" : money(seasonRate), seasonSeconds ? "season pace" : "no sample", clsFor(seasonRate)),
+    card("Matches", String(matches), "this season", ""),
   ].join("");
   const grid = $("#live-cards-body");
   if (grid.innerHTML !== liveCards) {
     grid.innerHTML = liveCards;
   }
-
-  const sessionCards = [
-    card("Season net", money(seasonNet), session.id || "not started", clsFor(seasonNet)),
-    card("Season spent", money(session.spent, false), "", ""),
-    card("Season gained", money(session.gained, false), "", ""),
-    card("Matches", String(Number(session.matches) || 0), "", ""),
-  ];
-  $("#live-session").innerHTML = sessionCards.join("");
 
   const events = state.recent_events || [];
   $("#events-note").textContent = events.length ? `${events.length} newest` : "";
@@ -693,7 +702,31 @@ function renderLive(state) {
     }).join("");
   }
   if (app.activeTab === "live") refreshLiveGraph(state).catch(showError);
+  renderCurrentMatch(state);
   renderOverview(state);
+}
+
+function renderCurrentMatch(state) {
+  const panel = $("#current-match-panel");
+  const cards = $("#current-match-cards");
+  const match = state.active_match;
+  if (!match) {
+    panel.hidden = true;
+    cards.innerHTML = "";
+    return;
+  }
+  panel.hidden = false;
+  $("#current-match-meta").textContent =
+    `${match.map || "Unknown"} · ${match.faction || "Unknown"} · ${duration(match.duration_s)}`;
+  const lives = match.lives == null ? "--" : match.lives;
+  cards.innerHTML = [
+    card("Net", money(match.balance), "live now", clsFor(match.balance)),
+    card("Spent", money(match.spent, false), "this match", ""),
+    card("Gained", money(match.gained, false), "this match", ""),
+    card("Cash / hour", match.cash_per_hour == null ? "--" : money(match.cash_per_hour), "match pace", clsFor(match.cash_per_hour)),
+    card("Map", esc(match.map || "Unknown"), `${esc(match.faction || "Unknown")} · ${lives} lives`, ""),
+    card("Duration", duration(match.duration_s), match.started_at ? `started ${clock(match.started_at)}` : "", ""),
+  ].join("");
 }
 
 // ------------------------------------------------------------------ gold
@@ -1450,12 +1483,14 @@ async function boot() {
   try {
     await loadSeasons();
     const wanted = new URLSearchParams(window.location.search).get("season");
+    const initialTab = tabFromHash();
     if (wanted) {
       await selectSeason(wanted);
+      showTab(initialTab);
     } else {
       await loadState();
       await loadInsights();
-      showTab("live");
+      showTab(initialTab);
       updateGoldCard();
       loadGold().catch(showError);
     }
