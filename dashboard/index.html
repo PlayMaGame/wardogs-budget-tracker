@@ -355,6 +355,8 @@
           <span id="current-match-meta" class="muted small"></span>
         </div>
         <div id="current-match-cards" class="grid"></div>
+        <div class="muted small" style="margin-top:12px">Money over the match</div>
+        <div id="current-match-chart"></div>
       </div>
       <div class="panel">
         <div class="filters">
@@ -673,7 +675,7 @@ function renderLive(state) {
   const seasonNet = Number(session.balance) || 0;
   const matches = Number(session.matches) || 0;
   const seasonSeconds = Number(session.duration_s) || 0;
-  const seasonRate = seasonSeconds > 0 ? (seasonNet / seasonSeconds) * 3600 : null;
+  const seasonRate = seasonSeconds > 0 ? Math.round((seasonNet / seasonSeconds) * 3600) : null;
   const liveCards = [
     card("Season net", money(seasonNet), `${matches} matches`, clsFor(seasonNet)),
     card("Season spent", money(session.spent, false), "this season", ""),
@@ -713,6 +715,7 @@ function renderCurrentMatch(state) {
   if (!match) {
     panel.hidden = true;
     cards.innerHTML = "";
+    $("#current-match-chart").innerHTML = "";
     return;
   }
   panel.hidden = false;
@@ -727,6 +730,11 @@ function renderCurrentMatch(state) {
     card("Map", esc(match.map || "Unknown"), `${esc(match.faction || "Unknown")} · ${lives} lives`, ""),
     card("Duration", duration(match.duration_s), match.started_at ? `started ${clock(match.started_at)}` : "", ""),
   ].join("");
+  const curve = Array.isArray(match.curve) ? match.curve.slice() : [];
+  if (match.started_at) {
+    curve.push({ time: new Date().toISOString(), balance: Number(match.balance) || 0 });
+  }
+  $("#current-match-chart").innerHTML = renderTimeChart(curve);
 }
 
 // ------------------------------------------------------------------ gold

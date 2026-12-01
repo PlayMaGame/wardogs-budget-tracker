@@ -299,6 +299,21 @@ class DashboardData:
         history = self._history()
         events = self._events()
         active_match = history.get("active_match")
+        active = _summary(active_match) if active_match else None
+        if active is not None:
+            curve = [{"time": active.get("started_at"), "balance": 0}]
+            for event in events:
+                if event.get("match_uid") != active.get("id"):
+                    continue
+                if event.get("event") not in ("spent", "gained"):
+                    continue
+                curve.append(
+                    {
+                        "time": event.get("time_utc"),
+                        "balance": _int(event.get("match_balance")),
+                    }
+                )
+            active["curve"] = curve
         recent_matches = [
             _summary(match)
             for match in reversed((history.get("matches") or [])[-10:])
@@ -306,9 +321,9 @@ class DashboardData:
         recent_sessions = list(reversed((history.get("sessions") or [])[-20:]))
         return {
             "updated_at": history.get("updated_at"),
-            "active_session": history.get("active_session"),
-            "active_match": _summary(active_match) if active_match else None,
-            "last_session": history.get("last_session"),
+            "active_session": self._session_summary(history.get("active_session")),
+            "active_match": active,
+            "last_session": self._session_summary(history.get("last_session")),
             "last_match": _summary(history.get("last_match")),
             "lifetime": history.get("lifetime") or {},
             "sessions": len(history.get("sessions") or []),
