@@ -1200,29 +1200,31 @@ class Tracker:
     def delete_match(self, uid):
         if self.history is None:
             raise RuntimeError("history is not available")
-        result = delete_match_files(
-            self.history.path,
-            EVENTS_CSV,
-            uid,
-            backup_root=BACKUP_DIR,
-        )
-        deleted = result.get("deleted") or {}
-        active_session = self.history.active_session or {}
-        if deleted.get("session_id") == active_session.get("id"):
-            self.session_spent = max(
-                0, self.session_spent - _int(deleted.get("spent"))
+        try:
+            result = delete_match_files(
+                self.history.path,
+                EVENTS_CSV,
+                uid,
+                backup_root=BACKUP_DIR,
             )
-            self.session_gained = max(
-                0, self.session_gained - _int(deleted.get("gained"))
-            )
-            self.session_balance -= _int(deleted.get("net"))
-        self.history.load()
-        self.last_match = self.history.last_match
-        self.last_match_chart = None
-        if self.overlay is not None:
-            self.update_overlay()
-        self.update_header()
-        return result
+            deleted = result.get("deleted") or {}
+            active_session = self.history.active_session or {}
+            if deleted.get("session_id") == active_session.get("id"):
+                self.session_spent = max(
+                    0, self.session_spent - int(deleted.get("spent") or 0)
+                )
+                self.session_gained = max(
+                    0, self.session_gained - int(deleted.get("gained") or 0)
+                )
+                self.session_balance -= int(deleted.get("net") or 0)
+            return result
+        finally:
+            # Reload even if a later step fails, otherwise the next save
+            # writes the stale in-memory match list back to disk.
+            self.history.load()
+            self.last_match = self.history.last_match
+            self.last_match_chart = None
+            self.update_header()
 
     def save_history(self):
         if self.history is None:
