@@ -447,6 +447,9 @@ class DashboardData:
         found = next((m for m in self._all_matches() if m.get("id") == uid), None)
         if found is None:
             return None
+        return self._match_detail(found)
+
+    def _match_detail(self, found):
         detail = dict(found)
         events = self._match_events(found)
         detail["events"] = events
@@ -463,6 +466,145 @@ class DashboardData:
         detail["curve"] = curve
         detail["role_xp"] = detail.get("role_xp") or {}
         return detail
+
+    # ------------------------------------------------------- graph ranges
+    RANGE_LABELS = {
+        "match": "Current game",
+        "today": "Today",
+        "week": "This week",
+        "month": "This month",
+    }
+
+    @staticmethod
+    def _range_start(range_key, now):
+        from datetime import timedelta
+
+        local = now.astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+        if range_key == "week":
+            local = local - timedelta(days=local.weekday())
+        elif range_key == "month":
+            local = local.replace(day=1)
+        return local.astimezone(timezone.utc)
+
+    def _cash_events(self):
+        return [
+            event
+            for event in self._events()
+            if event.get("event") in ("spent", "gained") and event.get("time_utc")
+        ]
+
+    def curve(self, range_key="match"):
+        """Cumulative net for the current match, today, this week or this month."""
+        now = datetime.now(timezone.utc)
+        range_key = range_key if range_key in self.RANGE_LABELS else "match"
+        if range_key == "match":
+            return self._match_curve(now)
+
+        start = self._range_start(range_key, now)
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        events = [
+            event
+            for event in self._cash_events()
+            if (parse_iso(event.get("time_utc")) or epoch) >= start
+        ]
+        events.sort(key=lambda event: parse_iso(event.get("time_utc")) or epoch)
+        points = []
+        total = spent = gained = 0
+        if events:
+            points.append({"time": start.isoformat(timespec="seconds"), "balance": 0})
+            for event in events:
+                amount = _int(event.get("amount"))
+                total += amount
+                if amount < 0:
+                    spent += -amount
+                else:
+                    gained += amount
+                points.append({"time": event["time_utc"], "balance": total})
+            points.append({"time": now.isoformat(timespec="seconds"), "balance": total})
+        window_matches = [
+            match
+            for match in self._all_matches()
+            if (parse_iso(match.get("started_at")) or epoch) >= start
+        ]
+        return {
+            "range": range_key,
+            "label": self.RANGE_LABELS[range_key],
+            "start": start.isoformat(timespec="seconds"),
+            "end": now.isoformat(timespec="seconds"),
+            "net": total,
+            "spent": spent,
+            "gained": gained,
+            "matches": len(window_matches),
+            "curve": points,
+            "match": None,
+            "live": any(match.get("active") for match in window_matches),
+            "source": None,
+        }
+
+    def _match_curve(self, now):
+        history = self._history()
+        active = history.get("active_match")
+        source = "active"
+        uid = active.get("id") if isinstance(active, dict) else None
+        if not uid:
+            last = history.get("last_match")
+            uid = last.get("id") if isinstance(last, dict) else None
+            source = "last"
+        empty = {
+            "range": "match",
+            "label": self.RANGE_LABELS["match"],
+            "start": None,
+            "end": now.isoformat(timespec="seconds"),
+            "net": 0,
+            "spent": 0,
+            "gained": 0,
+            "matches": 0,
+            "curve": [],
+            "match": None,
+            "live": False,
+            "source": None,
+        }
+        if not uid:
+            return empty
+        detail = self.match(uid)
+        if detail is None:
+            raw = active if source == "active" else history.get("last_match")
+            if not isinstance(raw, dict):
+                return empty
+            detail = self._match_detail(_summary(raw, now=now))
+        curve = list(detail.get("curve") or [])
+        live = bool(detail.get("active"))
+        if live:
+            stamp = now.isoformat(timespec="seconds")
+            if not curve or curve[-1].get("time") != stamp:
+                curve.append({"time": stamp, "balance": _int(detail.get("net"))})
+        return {
+            "range": "match",
+            "label": self.RANGE_LABELS["match"],
+            "start": detail.get("started_at"),
+            "end": detail.get("ended_at") or now.isoformat(timespec="seconds"),
+            "net": _int(detail.get("net")),
+            "spent": _int(detail.get("spent")),
+            "gained": _int(detail.get("gained")),
+            "matches": 1,
+            "curve": curve,
+            "match": detail,
+            "live": live,
+            "source": source,
+        }
+
+    def log(self, limit=300, kind=None):
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        events = list(self._cash_events())
+        if kind in ("spent", "gained"):
+            events = [event for event in events if event.get("event") == kind]
+        events.sort(key=lambda event: parse_iso(event.get("time_utc")) or epoch, reverse=True)
+        total = len(events)
+        try:
+            limit = max(1, min(2000, int(limit)))
+        except (TypeError, ValueError):
+            limit = 300
+        return {"total": total, "events": events[:limit]}
 
     def delete_match(self, uid):
         history_dir = os.path.dirname(os.path.abspath(self.history_path))
@@ -772,6 +914,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/insights":
                 self._json(data.insights())
+                return
+            if path == "/api/curve":
+                self._json(data.curve(_one(query, "range") or "match"))
+                return
+            if path == "/api/log":
+                self._json(
+                    data.log(_one(query, "limit") or 300, _one(query, "kind"))
+                )
                 return
             if path == "/api/sessions":
                 self._json(data.sessions())
