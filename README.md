@@ -54,6 +54,21 @@ OBS mode makes the overlay a normal visible window: it stays on screen when
 WARDOGS is not focused and appears in Alt-Tab. Launch without `--obs` for the
 normal click-through, game-only overlay.
 
+### FPS shows `--`
+
+The overlay counts frames from Windows' DXGI event trace. If it stays `--` during a match:
+
+1. Focus the game window — it reads `--` in menus and loading screens.
+2. Allow `logman.exe` and `tracerpt.exe` in your antivirus.
+3. Still `--`? Run this in PowerShell during a match and post the output in an issue:
+
+    ```powershell
+    logman start wd -p Microsoft-Windows-DXGI -o $env:TEMP\wd.etl -ets; sleep 4; logman stop wd -ets; tracerpt $env:TEMP\wd.etl -o $env:TEMP\wd.csv -of CSV -y; Import-Csv $env:TEMP\wd.csv | Group 'Event ID' | Sort Count -Desc | Select Name,Count -First 5
+    ```
+
+Windows builds report frames under different event IDs. If yours aren't in the
+list the tracker accepts, that output shows which ones to add.
+
 ## Dashboard
 
 Open **http://localhost:8765** while the tracker is running.
