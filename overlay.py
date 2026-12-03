@@ -95,6 +95,22 @@ SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 HWND_TOPMOST = ctypes.c_void_p(-1)
 
+OBS_WINDOW_CLASS = "WardogsCashOverlayObs"
+
+
+def _overlay_ex_style(obs_mode: bool) -> int:
+    """Extended window style for the normal overlay or OBS capture mode."""
+    style = WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+    if not obs_mode:
+        style |= WS_EX_LAYERED | WS_EX_TOOLWINDOW
+    return style
+
+
+def _overlay_class_name(obs_mode: bool, ident: int) -> str:
+    if obs_mode:
+        return OBS_WINDOW_CLASS
+    return f"WardogsCashOverlay_{ident}"
+
 # Window messages / functions.
 user32.DefWindowProcW.argtypes = [
     wintypes.HWND,
@@ -336,6 +352,44 @@ def _clock(seconds) -> str:
     return f"{total // 60}:{total % 60:02d}"
 
 
+SPAWN_HOUR_COLOUR = _rgb(255, 92, 92)
+SPAWN_MINUTE_COLOUR = _rgb(225, 225, 225)
+SPAWN_SECOND_COLOUR = _rgb(225, 225, 225)
+SPAWN_COLON_COLOUR = _rgb(150, 150, 150)
+SPAWN_PLACEHOLDER_COLOUR = _rgb(150, 150, 150)
+SPAWN_READY_COLOUR = _rgb(95, 235, 130)
+SPAWN_READY_AT = 10 * 60
+
+
+def _spawn_timer_segments(seconds):
+    """Colored pieces for the SPAWN timer: green after 10m, red HH:MM after 1h."""
+    if seconds is None:
+        return [("--", SPAWN_PLACEHOLDER_COLOUR, "value")]
+    try:
+        total = int(max(0.0, float(seconds)))
+    except (TypeError, ValueError):
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return [
+            (f"{hours:02d}", SPAWN_HOUR_COLOUR, "value"),
+            (":", SPAWN_COLON_COLOUR, "value"),
+            (f"{minutes:02d}", SPAWN_HOUR_COLOUR, "value"),
+        ]
+    if total >= SPAWN_READY_AT:
+        return [
+            (f"{minutes:02d}", SPAWN_READY_COLOUR, "value"),
+            (":", SPAWN_COLON_COLOUR, "value"),
+            (f"{secs:02d}", SPAWN_READY_COLOUR, "value"),
+        ]
+    return [
+        (f"{minutes:02d}", SPAWN_MINUTE_COLOUR, "value"),
+        (":", SPAWN_COLON_COLOUR, "value"),
+        (f"{secs:02d}", SPAWN_SECOND_COLOUR, "value"),
+    ]
+
+
 def _duration_text(seconds) -> str:
     try:
         total = int(max(0.0, float(seconds)))
@@ -458,11 +512,13 @@ class Overlay(threading.Thread):
         x: int = 7,
         y: int = 7,
         only_foreground: bool = True,
+        obs_mode: bool = False,
     ):
         super().__init__(daemon=True, name="wardogs-overlay")
         self.x = x
         self.y = y
-        self.only_foreground = only_foreground
+        self.obs_mode = bool(obs_mode)
+        self.only_foreground = bool(only_foreground) and not self.obs_mode
         self._game_pid = None
         self._lock = threading.Lock()
         self._state = {
@@ -476,6 +532,7 @@ class Overlay(threading.Thread):
             "elevated": None,
             "cash_per_hour": None,
             "gold": None,
+            "spawn_at": None,
         }
         self._stop_event = threading.Event()
         self._ready = threading.Event()
@@ -939,6 +996,14 @@ class Overlay(threading.Thread):
             status_colour = _rgb(150, 150, 150)
             status_text = "--"
 
+        spawn_at = state.get("spawn_at")
+        spawn_age = None
+        if spawn_at is not None:
+            try:
+                spawn_age = time.time() - float(spawn_at)
+            except (TypeError, ValueError):
+                spawn_age = None
+
         segments = [
             ("● ", status_colour, "label"),
             (status_text, status_colour, "label"),
@@ -966,6 +1031,10 @@ class Overlay(threading.Thread):
                 fps_colour,
                 "value",
             ),
+            (gap, label_colour, "label"),
+            ("SPAWN", label_colour, "label"),
+            (" ", label_colour, "label"),
+            *_spawn_timer_segments(spawn_age),
             (gap, label_colour, "label"),
             ("GOLD", label_colour, "label"),
             (" ", label_colour, "label"),
@@ -1082,7 +1151,7 @@ class Overlay(threading.Thread):
 
     def _create(self) -> None:
         hinst = kernel32.GetModuleHandleW(None)
-        class_name = f"WardogsCashOverlay_{id(self)}"
+        class_name = _overlay_class_name(self.obs_mode, id(self))
 
         self._wndproc = WNDPROC(self._wnd_proc)
         wc = WNDCLASSW()
@@ -1100,13 +1169,7 @@ class Overlay(threading.Thread):
         if not user32.RegisterClassW(ctypes.byref(wc)):
             raise ctypes.WinError(ctypes.get_last_error())
 
-        ex_style = (
-            WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE
-        )
+        ex_style = _overlay_ex_style(self.obs_mode)
         hwnd = user32.CreateWindowExW(
             ex_style,
             class_name,
@@ -1125,7 +1188,8 @@ class Overlay(threading.Thread):
             raise ctypes.WinError(ctypes.get_last_error())
         self._hwnd = hwnd
 
-        user32.SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA)
+        if not self.obs_mode:
+            user32.SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA)
         user32.SetWindowPos(
             hwnd,
             HWND_TOPMOST,

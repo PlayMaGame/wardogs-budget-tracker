@@ -20,5 +20,5 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python cash_tracker.py --stay
+python cash_tracker.py --stay %*
 if errorlevel 1 pause

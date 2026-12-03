@@ -1049,6 +1049,12 @@ class Tracker:
             rate = None
         values["cash_per_hour"] = rate
         values["fps"] = self.fps
+        spawn_at = None
+        if self.breadcrumbs is not None:
+            spawns = self.breadcrumbs.spawn_events()
+            if spawns:
+                spawn_at = spawns[-1].timestamp()
+        values["spawn_at"] = spawn_at
         values["elevated"] = self.game_elevated
         gold = self.gold.peek() if self.gold is not None else None
         values["gold"] = gold if gold and gold.get("price") is not None else None
@@ -2222,6 +2228,11 @@ def main():
         help="do not draw the in-game cash overlay",
     )
     parser.add_argument(
+        "--obs",
+        action="store_true",
+        help="make the overlay capturable by OBS Window Capture",
+    )
+    parser.add_argument(
         "--no-fps",
         action="store_true",
         help="do not sample FPS with Windows ETW",
@@ -2324,7 +2335,7 @@ def main():
         overlay = (
             None
             if args.no_overlay
-            else Overlay(args.overlay_x, args.overlay_y, only_foreground=False)
+            else Overlay(args.overlay_x, args.overlay_y, only_foreground=False, obs_mode=args.obs)
         )
         tracker = Tracker(
             None, steam_name="DEMO", ui=ui, write_csv=False, overlay=overlay
@@ -2370,7 +2381,7 @@ def main():
         overlay = (
             None
             if args.no_overlay
-            else Overlay(args.overlay_x, args.overlay_y)
+            else Overlay(args.overlay_x, args.overlay_y, obs_mode=args.obs)
         )
         tracker = Tracker(
             presence,

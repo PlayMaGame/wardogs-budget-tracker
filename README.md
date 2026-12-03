@@ -35,6 +35,25 @@ Shows balance, spent, gained, cash per hour, FPS, and the current gold-bar price
 **Hold F8** in game to open the current-match cash graph and the 90-day gold chart.
 Release F8 to close it. The overlay is click-through and never blocks your mouse.
 
+### OBS
+
+To capture the overlay with OBS, start the tracker in OBS mode:
+
+```bat
+start_cash_tracker.bat --obs
+```
+
+There is also a separate **Wardogs Cash Tracker (OBS)** shortcut on the desktop,
+which runs `start_cash_tracker_obs.bat`.
+
+In OBS, add **Window Capture** and choose `[python.exe]: Wardogs Cash`.
+Use **Windows 10 (1903 and up)** as the capture method and turn **Client Area** on.
+The F8 charts are captured too.
+
+OBS mode makes the overlay a normal visible window: it stays on screen when
+WARDOGS is not focused and appears in Alt-Tab. Launch without `--obs` for the
+normal click-through, game-only overlay.
+
 ## Dashboard
 
 Open **http://localhost:8765** while the tracker is running.
